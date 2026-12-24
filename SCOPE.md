@@ -9,6 +9,7 @@ authoritative statement. In short:
 - Secrets are **never inferred**. A file with no declared secrets is *skipped and
   reported as skipped*, because guessing which inputs are sensitive produces
   confident verdicts about the wrong property.
+- It is a syntactic dependency check, not a formal proof.
 - Within the supported Verilog subset the analysis over-approximates, so
   `constant-time` is conservative there and `LEAKY` names the reaching signals.
 
@@ -18,8 +19,8 @@ authoritative statement. In short:
 |---|---|---|
 | `constant-time` | checked, no declared secret reaches the completion signal | `checked` |
 | `LEAKY` | checked, a secret reaches it — annotation on the diff, job fails | `checked`, `leaks` |
-| `UNKNOWN — not checked` | the analysis could not read the file. **No verdict.** | `unknown` |
-| `skipped` | no secrets declared for this file | neither |
+| `UNKNOWN — not checked` | the analysis could not read the file, or a declared secret is not in it, or no file matches the path. **No verdict**, job fails | `unknown` |
+| `skipped` | no secrets declared for this file. Does not fail the job, unless nothing else was checked | neither |
 
 `unknown` is a separate output, and unanalysable files are excluded from `checked`,
 for one reason: the summary table used to render anything that was not `LEAKY` as
@@ -27,8 +28,8 @@ for one reason: the summary table used to render anything that was not `LEAKY` a
 as a pass — the worst place for that error to happen, because a green table is
 exactly what a reviewer trusts.
 
-An unanalysable file now carries a warning annotation saying it was **NOT** checked,
-and the summary states the count up front so a skimmed headline cannot mislead.
+An unanalysable file carries an error annotation saying it was **NOT** checked, and the
+job fails with exit code 2. Set `fail-on-unknown: false` to report without failing.
 
 ## What it does not do
 

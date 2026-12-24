@@ -12,7 +12,8 @@ inputs:
   files:
     description: >-
       Newline- or comma-separated list of Verilog files to check. Globs are expanded.
-      Defaults to every .v file tracked by git.
+      Defaults to every .v and .sv file tracked by git. A path or pattern that matches
+      nothing is reported as UNKNOWN.
     required: false
     default: ""
   secrets:
@@ -35,6 +36,12 @@ inputs:
     default: ""
   fail-on-leak:
     description: "Fail the job when a leak is found. Set false to report only."
+    required: false
+    default: "true"
+  fail-on-unknown:
+    description: >-
+      Fail the job when a file could not be analysed, or when nothing was checked. Set
+      false to report only. The file is still listed as not checked.
     required: false
     default: "true"
   python-version:
@@ -60,7 +67,7 @@ runs:
   using: "composite"
   steps:
     - name: Set up Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
       with:
         python-version: ${{ inputs.python-version }}
 
@@ -70,13 +77,12 @@ runs:
       # repository. `pip install ctbench` here 404s and fails the action for every
       # user, which is what it did before this line changed.
       #
-      # Tracking @main rather than a tag: ctbench has no release tags yet, and
-      # pinning to one that does not exist would fail exactly as loudly. The
-      # trade-off is real — a push to ctbench main changes the verdicts this action
-      # produces — so pin this to a tag as soon as one is cut.
+      # Pinned to a commit, ctbench 1.2.0. Tracking @main meant that a push to another
+      # repository could change the verdicts of a release of this one. Raise the pin
+      # here and in requirements-dev.txt together; a test compares them.
       run: >-
         python -m pip install --quiet --disable-pip-version-check
-        "ctbench @ git+https://github.com/nickharris808/ctbench@main"
+        "ctbench @ git+https://github.com/nickharris808/ctbench@90b301998074c2fbbaabd243788afa14e469d8ac"
 
     - name: Run the constant-time audit
       id: audit
@@ -87,4 +93,5 @@ runs:
         CTA_OBSERVATION: ${{ inputs.observation }}
         CTA_CONFIG: ${{ inputs.config }}
         CTA_FAIL_ON_LEAK: ${{ inputs.fail-on-leak }}
+        CTA_FAIL_ON_UNKNOWN: ${{ inputs.fail-on-unknown }}
       run: python "${{ github.action_path }}/audit.py"

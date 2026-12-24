@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -101,7 +103,7 @@ def test_fail_on_leak_false_reports_without_failing(workdir, monkeypatch):
 
 def test_file_without_declared_secrets_is_skipped_not_guessed(workdir, monkeypatch, capsys):
     rc = _run(monkeypatch, CTA_FILES="leaky.v")
-    assert rc == 0, "a skip is not a failure"
+    assert rc == 2, "the only file was skipped, so nothing was checked"
     out = capsys.readouterr().out
     assert "::notice file=leaky.v::ct-audit skipped" in out
     report = json.loads(Path("ct-audit-report.json").read_text())
@@ -134,10 +136,11 @@ def test_config_overrides_the_default_secrets(workdir, monkeypatch):
     cfg = workdir / "ct.json"
     cfg.write_text(json.dumps([{"file": "leaky.v", "observation": "done", "secrets": []}]))
     # empty per-file secrets -> skipped, even though CTA_SECRETS is set
-    rc = _run(monkeypatch, CTA_FILES="leaky.v", CTA_SECRETS="x,y", CTA_CONFIG=str(cfg))
-    assert rc == 0
+    rc = _run(monkeypatch, CTA_FILES="*.v", CTA_SECRETS="x,y", CTA_CONFIG=str(cfg))
+    assert rc == 0, "an explicit skip beside a checked file is not a failure"
     report = json.loads(Path("ct-audit-report.json").read_text())
-    assert report["results"][0]["status"] == "skipped"
+    assert {r["file"]: r["status"] for r in report["results"]} == {
+        "clean.v": "checked", "leaky.v": "skipped"}
 
 
 def test_glob_expansion(workdir, monkeypatch):
@@ -162,12 +165,12 @@ def test_newline_separated_files(workdir, monkeypatch):
 # Robustness.
 # ---------------------------------------------------------------------------
 
-def test_unparseable_file_warns_and_does_not_crash(workdir, monkeypatch, capsys):
+def test_unparseable_file_fails_the_job_and_does_not_crash(workdir, monkeypatch, capsys):
     (workdir / "junk.v").write_text("this is not verilog at all")
     rc = _run(monkeypatch, CTA_FILES="junk.v", CTA_SECRETS="x")
     out = capsys.readouterr().out
-    assert "::warning file=junk.v::" in out
-    assert rc == 0, "an unparseable file is not a leak"
+    assert "::error file=junk.v::" in out
+    assert rc == 2, "a file that could not be read is not a pass"
 
 
 def test_missing_observation_signal_is_an_error_not_a_pass(workdir, monkeypatch, capsys):
@@ -194,17 +197,73 @@ def test_an_unanalysable_file_is_reported_as_unknown_not_constant_time(workdir, 
         "  child u_child (.clk(clk), .key(key), .done(done));\n"
         "endmodule\n"
     )
-    _run(monkeypatch, CTA_FILES="hier.v", CTA_SECRETS="key")
+    assert _run(monkeypatch, CTA_FILES="hier.v", CTA_SECRETS="key") == 2
     out = capsys.readouterr().out
     report = json.loads(Path("ct-audit-report.json").read_text())
 
     assert report["results"][0]["status"] == "unknown"
     assert report["unknown"] == 1
     assert report["checked"] == 0
-    assert "::warning" in out and "NO VERDICT" in out
+    assert "::error file=hier.v::" in out and "NO VERDICT" in out
     # the rendered table must not describe it as constant-time
     assert "UNKNOWN — not checked" in out
     assert "| constant-time |" not in out
+
+
+# ---------------------------------------------------------------------------
+# A green job must mean that something was checked, and that all of it was.
+# ---------------------------------------------------------------------------
+
+HIER = "module t(input key, output done);\n  child u(.key(key), .done(done));\nendmodule\n"
+
+
+def test_a_misspelt_secret_fails_the_job(workdir, monkeypatch):
+    assert _run(monkeypatch, CTA_FILES="leaky.v", CTA_SECRETS="kye") == 2
+
+
+def test_an_unread_file_outranks_a_leak(workdir, monkeypatch):
+    (workdir / "hier.v").write_text(HIER)
+    assert _run(monkeypatch, CTA_FILES="leaky.v,hier.v", CTA_SECRETS="x,y,key") == 2
+
+
+@pytest.mark.parametrize("files", ["rtl/*.v", "clean.v,missing.v"])
+def test_a_path_that_matches_nothing_fails_the_job(workdir, monkeypatch, files, capsys):
+    assert _run(monkeypatch, CTA_FILES=files, CTA_SECRETS="x,y") == 2
+    assert "no file matches" in capsys.readouterr().out
+
+
+def test_an_empty_repository_is_not_a_pass(tmp_path, monkeypatch, workdir):
+    (tmp_path / "leaky.v").unlink()
+    (tmp_path / "clean.v").unlink()
+    assert _run(monkeypatch, CTA_SECRETS="x,y") == 2
+
+
+def test_a_binary_file_fails_the_job(workdir, monkeypatch):
+    (workdir / "bin.v").write_bytes(b"\xff\xfe\x00")
+    assert _run(monkeypatch, CTA_FILES="clean.v,bin.v", CTA_SECRETS="x,y") == 2
+
+
+def test_a_config_entry_without_a_file_fails_the_job(workdir, monkeypatch):
+    cfg = workdir / "ct.json"
+    cfg.write_text(json.dumps([{"file": "claen.v", "secrets": ["x", "y"]}]))
+    assert _run(monkeypatch, CTA_FILES="clean.v", CTA_SECRETS="x,y", CTA_CONFIG=str(cfg)) == 2
+
+
+def test_discovery_includes_systemverilog_and_names_with_spaces(workdir, monkeypatch):
+    (workdir / "a b.sv").write_text(LEAKY)
+    subprocess.run(["git", "init", "-q"], check=True)
+    subprocess.run(["git", "add", "a b.sv", "clean.v"], check=True)
+    assert _run(monkeypatch, CTA_SECRETS="x,y") == 1
+    report = json.loads(Path("ct-audit-report.json").read_text())
+    assert [r["file"] for r in report["results"]] == ["a b.sv", "clean.v"]
+
+
+def test_fail_on_unknown_false_reports_without_failing(workdir, monkeypatch, capsys):
+    (workdir / "hier.v").write_text(HIER)
+    rc = _run(monkeypatch, CTA_FILES="hier.v", CTA_SECRETS="key", CTA_FAIL_ON_UNKNOWN="false")
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "::warning file=hier.v::" in out and "Nothing was checked" in out
 
 
 # ---------------------------------------------------------------------------
@@ -255,6 +314,15 @@ def test_action_yml_is_valid_and_wires_every_input():
 def test_action_outputs_match_what_the_script_writes():
     meta = yaml.safe_load((ACTION_DIR / "action.yml").read_text())
     assert set(meta["outputs"]) == {"leaks", "checked", "unknown", "report"}
+
+
+def test_everything_the_action_fetches_is_pinned_to_a_commit():
+    """`@main` let a push to another repository change what a release of this one says."""
+    text = (ACTION_DIR / "action.yml").read_text()
+    refs = re.findall(r"^\s*uses: \S+@(\S+)", text, re.M) + re.findall(r"ctbench@([^\s\"]+)", text)
+    assert len(refs) == 2
+    assert all(re.fullmatch(r"[0-9a-f]{40}", r) for r in refs), refs
+    assert f"ctbench@{refs[1]}" in (ACTION_DIR / "requirements-dev.txt").read_text()
 
 
 def test_action_installs_the_checker():

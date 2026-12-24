@@ -1,9 +1,8 @@
 # Test dependencies for the action. The action itself needs only `ctbench`,
 # which action.yml installs on the runner.
-# The three checkers are not on PyPI, so they are installed straight from their
-# public repositories. This is what makes a clean `pip install -r` work today for
-# anyone; swap these for plain version specifiers once they are published.
-ctbench @ git+https://github.com/nickharris808/ctbench@main
+# ctbench is not on PyPI, so it is installed from its public repository, at the same
+# commit as in action.yml.
+ctbench @ git+https://github.com/nickharris808/ctbench@90b301998074c2fbbaabd243788afa14e469d8ac
 pytest>=7.4
 pyyaml>=6.0
 ruff>=0.14,<0.15

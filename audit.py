@@ -8,7 +8,12 @@ under the composite action and from a shell. Emits three things:
 * a *job summary* table, so the PR page shows what was checked;
 * a JSON *report*, so downstream jobs can consume the result.
 
-Exit status is 1 when a leak is found and `CTA_FAIL_ON_LEAK` is true.
+Exit status, the same as `ctbench check`:
+
+* 2 when any file reached no verdict, or when nothing was checked at all, and
+  `CTA_FAIL_ON_UNKNOWN` is true. This outranks 1;
+* 1 when a leak is found and `CTA_FAIL_ON_LEAK` is true;
+* 0 otherwise.
 
 The design decision worth stating: a file whose secrets are not declared is
 **skipped and reported as skipped**, never guessed at. Inventing a secret set would
@@ -34,21 +39,29 @@ def _split(value: str) -> list[str]:
     return [c.strip() for c in value.replace(",", "\n").splitlines() if c.strip()]
 
 
-def discover_files(spec: str) -> list[Path]:
-    """Expand the file spec, or fall back to every git-tracked .v file."""
+def discover_files(spec: str) -> tuple[list[Path], list[str]]:
+    """Expand the file spec, or fall back to every git-tracked .v and .sv file.
+
+    Also returns the patterns that matched no file, so that a typo in a path is
+    reported instead of quietly shrinking the audit.
+    """
     if spec:
-        out: list[Path] = []
+        out: set[Path] = set()
+        unmatched: list[str] = []
         for pattern in _split(spec):
-            matched = [Path(p) for p in glob.glob(pattern, recursive=True)]
-            out.extend(matched or ([Path(pattern)] if Path(pattern).is_file() else []))
-        return sorted({p for p in out if p.is_file()})
+            matched = {Path(p) for p in [pattern, *glob.glob(pattern, recursive=True)]
+                       if Path(p).is_file()}
+            out |= matched
+            if not matched:
+                unmatched.append(pattern)
+        return sorted(out), unmatched
     try:
         listed = subprocess.run(
-            ["git", "ls-files", "*.v"], capture_output=True, text=True, check=True
-        ).stdout.split()
+            ["git", "ls-files", "-z", "*.v", "*.sv"], capture_output=True, text=True, check=True
+        ).stdout.split("\0")
     except (subprocess.CalledProcessError, FileNotFoundError):
-        listed = glob.glob("**/*.v", recursive=True)
-    return sorted({Path(p) for p in listed if Path(p).is_file()})
+        listed = glob.glob("**/*.v", recursive=True) + glob.glob("**/*.sv", recursive=True)
+    return sorted({Path(p) for p in listed if p and Path(p).is_file()}), []
 
 
 def load_config(path: str) -> dict[str, dict[str, Any]]:
@@ -62,14 +75,18 @@ def load_config(path: str) -> dict[str, dict[str, Any]]:
     return {e["file"]: e for e in entries}
 
 
+def no_verdict(file: Path | str, detail: str) -> dict[str, Any]:
+    return {"file": str(file), "status": "unknown", "verdict": "UNKNOWN", "detail": detail}
+
+
 def audit_one(path: Path, observation: str, secrets: list[str],
               module: str | None) -> dict[str, Any]:
     from ctbench.cone import UNKNOWN, check
 
     try:
         v = check(path.read_text(), observation, secrets, module)
-    except ValueError as exc:
-        return {"file": str(path), "status": "error", "detail": str(exc)}
+    except (OSError, ValueError) as exc:
+        return no_verdict(path, f"cannot read this file: {exc}")
     d = v.to_dict()
     d["file"] = str(path)
     # An UNKNOWN is not a check that happened to come out clean: nothing was
@@ -81,14 +98,12 @@ def audit_one(path: Path, observation: str, secrets: list[str],
     return d
 
 
-def annotate(result: dict[str, Any]) -> None:
+def annotate(result: dict[str, Any], unknown_level: str = "error") -> None:
     """Emit a GitHub annotation so the finding lands on the diff."""
     f = result["file"]
-    if result["status"] == "error":
-        print(f"::warning file={f}::ct-audit could not parse this file: {result['detail']}")
-    elif result["status"] == "unknown":
+    if result["status"] == "unknown":
         print(
-            f"::warning file={f}::ct-audit reached NO VERDICT for this file — it was "
+            f"::{unknown_level} file={f}::ct-audit reached NO VERDICT for this file — it was "
             f"NOT checked and must not be read as constant-time. {result['detail']}"
         )
     elif result["status"] == "skipped":
@@ -107,12 +122,20 @@ def summary(results: list[dict[str, Any]]) -> str:
     unknown = [r for r in results if r["status"] == "unknown"]
 
     lines = ["## Constant-time audit", ""]
+    skipped = [r for r in results if r["status"] == "skipped"]
     if leaky:
         lines.append(f"**{len(leaky)} file(s) leak.** Completion timing depends on a secret.")
     elif clean:
-        lines.append(f"All {len(clean)} checked file(s) are constant-time.")
+        lines.append(
+            f"No declared secret reaches the completion signal in {len(clean)} of "
+            f"{len(results)} file(s)."
+        )
     else:
-        lines.append("Nothing was checked.")
+        lines.append("**Nothing was checked.**")
+    if skipped:
+        lines.append(
+            f"\n{len(skipped)} file(s) were skipped because no secrets are declared for them."
+        )
     if unknown:
         # Stated separately and up front: a reader who skims the headline must not
         # come away thinking these files were cleared.
@@ -135,22 +158,28 @@ def summary(results: list[dict[str, Any]]) -> str:
         "",
         (
             "<sub>Verdicts cover completion timing against declared secrets only — not "
-            "power, EM, or cache channels. The checker is a syntactic over-approximation: "
-            "`constant-time` is conservative, `LEAKY` names the reaching signals so you "
-            "can confirm. Secrets are declared, never inferred.</sub>"
+            "power, EM, or cache channels. The checker is a syntactic dependency check, not "
+            "a formal proof. `LEAKY` names the reaching signals so you can confirm. Secrets "
+            "are declared, never inferred.</sub>"
         ),
     ]
     return "\n".join(lines)
 
 
 def main() -> int:
-    files = discover_files(_env("CTA_FILES"))
+    files, unmatched = discover_files(_env("CTA_FILES"))
     default_secrets = _split(_env("CTA_SECRETS"))
     default_obs = _env("CTA_OBSERVATION", "done") or "done"
     config = load_config(_env("CTA_CONFIG"))
     fail_on_leak = _env("CTA_FAIL_ON_LEAK", "true").lower() != "false"
+    fail_on_unknown = _env("CTA_FAIL_ON_UNKNOWN", "true").lower() != "false"
 
-    results: list[dict[str, Any]] = []
+    results = [no_verdict(p, "no file matches this path or pattern") for p in unmatched]
+    results += [
+        no_verdict(name, "listed in the config, but there is no such file")
+        for name in config
+        if not Path(name).is_file() and name not in {p.name for p in files}
+    ]
     for path in files:
         entry = config.get(str(path)) or config.get(path.name) or {}
         secrets = entry.get("secrets", default_secrets)
@@ -165,7 +194,7 @@ def main() -> int:
         results.append(audit_one(path, observation, secrets, module))
 
     for r in results:
-        annotate(r)
+        annotate(r, "error" if fail_on_unknown else "warning")
 
     leaks = sum(1 for r in results if r.get("verdict") == "LEAKY")
     checked = sum(1 for r in results if r["status"] == "checked")
@@ -188,6 +217,10 @@ def main() -> int:
                 f"report={report_path}\n"
             )
 
+    if fail_on_unknown and (unknown or not checked):
+        if not checked:
+            print("::error::ct-audit checked nothing, so this is not a pass.")
+        return 2
     if leaks and fail_on_leak:
         return 1
     return 0

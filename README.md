@@ -6,7 +6,7 @@
 [![Action](https://img.shields.io/badge/GitHub-Action-2088FF.svg)](action.yml)
 [![CI](https://github.com/nickharris808/ct-audit-action/actions/workflows/selftest.yml/badge.svg)](https://github.com/nickharris808/ct-audit-action/actions/workflows/selftest.yml)
 
-> **▶ [Try it in your browser](https://huggingface.co/spaces/nickh007/hw-verify)** — paste Verilog, get a formal constant-time verdict with the leaking signals named. No install, nothing uploaded.
+> **▶ [Try it in your browser](https://huggingface.co/spaces/nickh007/hw-verify)** — paste Verilog, get a constant-time check of its signal dependencies with the leaking signals named. It is a syntactic check, not a formal proof. No install, nothing uploaded.
 
 
 ## Why this exists
@@ -48,6 +48,9 @@ jobs:
 
 That is the whole configuration for the common case. The job fails if any completion
 signal depends on `key` or `nonce`, and the offending signals are annotated on the diff.
+**It also fails if a file could not be checked.** Each file needs every secret you list; a
+file without one of them is `UNKNOWN`, because a misspelt name looks the same. If your
+modules have different secrets, use [per-file secrets](#per-file-secrets).
 
 Run the same check locally before you push:
 
@@ -93,11 +96,12 @@ and the job summary gets a table:
 
 | Input | Default | Meaning |
 |---|---|---|
-| `files` | every git-tracked `.v` | newline- or comma-separated paths; globs expanded |
+| `files` | every git-tracked `.v` and `.sv` | newline- or comma-separated paths; globs expanded. One that matches nothing is `UNKNOWN` |
 | `secrets` | *(none)* | comma-separated secret input names |
 | `observation` | `done` | the completion signal |
 | `config` | *(none)* | JSON with per-file `observation`/`secrets`, overriding the above |
 | `fail-on-leak` | `true` | set `false` to report without failing |
+| `fail-on-unknown` | `true` | fail when a file reached no verdict, or nothing was checked. Set `false` to report without failing |
 | `python-version` | `3.11` | Python used to run the checker |
 
 ## Outputs
@@ -106,6 +110,7 @@ and the job summary gets a table:
 |---|---|
 | `leaks` | number of files whose completion signal depends on a secret |
 | `checked` | number of files actually checked |
+| `unknown` | number of files that reached no verdict and were **not** checked |
 | `report` | path to `ct-audit-report.json` |
 
 ## Per-file secrets
@@ -135,22 +140,29 @@ ct-audit skipped: no secrets declared for this file; secrets are never inferred
 ```
 
 Guessing which inputs are sensitive would produce confident verdicts about the wrong
-property. A skip is visible in the summary table, so an unconfigured file cannot quietly
-look like a pass.
+property. A skip does not fail the job, unless every file was skipped. It is counted in the
+summary, so look there before you read a green job as "all files are fine".
 
 ## Scope
 
 Verdicts cover **completion timing** against the declared secrets. Not power, not EM, not
-cache, not microarchitectural state. The checker is a syntactic fan-in analysis including
-every enclosing `if`/`case` guard, so **within the supported subset** it
+cache, not microarchitectural state. The checker is not a formal proof. It is a syntactic
+fan-in analysis including every enclosing `if`/`case` guard, so **within the supported subset** it
 **over-approximates**: `constant-time` is conservative there, and `LEAKY` names the
 reaching signals so a human can confirm rather than take it on faith.
 
 A file the checker cannot read — one containing a submodule instantiation, a `for` loop,
 `generate`, a `function`, or a macro — is reported as **`UNKNOWN — not checked`** in the
-job summary and carries a warning annotation. It is counted in the `unknown` output, never
-in `checked`, and never rendered as constant-time. An unparseable file produces a warning,
-never a silent pass.
+job summary, carries an error annotation, and fails the job with exit code 2 unless
+`fail-on-unknown` is `false`. It is counted in the `unknown` output, never in `checked`,
+and never rendered as constant-time.
+
+> **Version 1.0 did not do this.** The job stayed green when a file could not be read, when
+> a path matched no file, and when a secret was misspelt. It also used a ctbench that
+> passed some leaky designs. Run the audit again on anything you relied on it for.
+
+ctbench is pinned to a commit in `action.yml`, so a release of this action always gives the
+same verdict for the same source.
 
 ## Development
 
@@ -159,7 +171,7 @@ pip install -r requirements-dev.txt
 pytest tests -q && ruff check .
 ```
 
-17 tests, run without a GitHub runner: the action is a Python script driven by `CTA_*`
+27 tests, run without a GitHub runner: the action is a Python script driven by `CTA_*`
 environment variables precisely so it is testable. `action.yml` itself is parsed and
 checked — every declared input must reach the script, and the declared outputs must match
 what the script writes. The self-test workflow also runs the action *as a user would*,

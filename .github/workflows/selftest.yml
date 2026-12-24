@@ -52,3 +52,26 @@ jobs:
           test "${{ steps.audit.outputs.leaks }}" = "1" \
             || { echo "expected 1 leak, got ${{ steps.audit.outputs.leaks }}"; exit 1; }
           test "${{ steps.audit.outputs.checked }}" = "1"
+
+  # A file the checker cannot read must turn the job red.
+  action-fails-on-an-unread-file:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Write a module whose completion signal comes from a submodule
+        run: |
+          mkdir -p demo && cat > demo/hier.v <<'VERILOG'
+          module hier (input key, output done);
+              child u (.key(key), .done(done));
+          endmodule
+          VERILOG
+      - uses: ./
+        id: audit
+        continue-on-error: true
+        with:
+          files: demo/hier.v
+          secrets: key
+      - name: The action must have failed and counted the file as unknown
+        run: |
+          test "${{ steps.audit.outcome }}" = "failure"
+          grep -q '"unknown": 1' ct-audit-report.json
